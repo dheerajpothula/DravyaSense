@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useSearchParams } from 'react-router-dom'
 import {
   type DatasetDetail,
   type DatasetSummary,
@@ -78,6 +79,8 @@ function colorFor(label: string, idx: number): string {
   return CATEGORY_COLORS[label] ?? FALLBACK_COLORS[idx % FALLBACK_COLORS.length]
 }
 
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
+
 /* ─────────────────────────────────────────────────────────────────
    Phase
 ───────────────────────────────────────────────────────────────── */
@@ -123,6 +126,10 @@ export default function PCAPage() {
 
   // ── Phase ─────────────────────────────────────────────────────
   const [phase, setPhase] = useState<Phase>('idle')
+  const [searchParams] = useSearchParams()
+  const deepLinkHandledRef     = useRef<string | null>(null)
+  const restoredProcessedIdRef = useRef<string | null>(null)
+  const restoredPcaConfigRef   = useRef<{ features: string[]; nComponents: number } | null>(null)
 
   /* ── Derived values ──────────────────────────────────────────── */
   const sensorColumns = useMemo(() => {
@@ -142,22 +149,47 @@ export default function PCAPage() {
     try { return JSON.parse(detail.column_units) } catch { return {} }
   }, [detail])
 
+  const activeProcessed = useMemo(
+    () => processedList.find((p) => p.id === selectedProcessedId) ?? null,
+    [processedList, selectedProcessedId]
+  )
+
+  const actualSampleCount = useMemo(() => {
+    if (inputType === 'processed_dataset') {
+      return processedDetail?.row_count ?? activeProcessed?.row_count ?? null
+    }
+    return detail?.row_count ?? null
+  }, [inputType, processedDetail, activeProcessed, detail])
+
   const maxComponents = useMemo(() => {
-    if (!detail) return 2
-    return Math.min(detail.row_count, sensorColumns.length)
-  }, [detail, sensorColumns])
+    if (actualSampleCount === null || selectedFeatures.length === 0) return 0
+    return Math.min(actualSampleCount, selectedFeatures.length)
+  }, [actualSampleCount, selectedFeatures.length])
+
+  const hasValidInput = inputType === 'raw_dataset'
+    ? !!selectedRawId && !!detail
+    : !!selectedProcessedId && processedList.some((p) => p.id === selectedProcessedId)
+
+  const sampleCountValid = actualSampleCount !== null && actualSampleCount >= 2
+  const featuresValid    = selectedFeatures.length >= 2
+  const componentsValid  =
+    sampleCountValid &&
+    featuresValid &&
+    maxComponents >= 2 &&
+    Number.isInteger(nComponents) &&
+    nComponents >= 2 &&
+    nComponents <= maxComponents
+
+  const canRun = hasValidInput && sampleCountValid && featuresValid && componentsValid && !running
 
   /* ── Load dataset list ──────────────────────────────────────── */
   useEffect(() => {
+    const hasDeepLink = !!searchParams.get('experiment')
     listDatasets()
       .then((list) => {
         setDatasets(list)
         setListLoading(false)
-        // Prefer the Magnolia Electronic Tongue dataset as the initial
-        // selection — identified by measurement_type + research source
-        // attribution.  Fallback: any electronic-tongue dataset, then the
-        // first available.  This never overrides an explicit user choice
-        // because it only runs once on mount.
+        if (hasDeepLink) return
         const preferred =
           list.find((d) =>
             d.measurement_type === 'electronic_tongue' &&
@@ -169,52 +201,74 @@ export default function PCAPage() {
         if (preferred) setSelectedRawId(preferred.id)
       })
       .catch(() => { setListLoading(false) })
-  }, [])
+  }, [searchParams])
 
   /* ── Load dataset detail when raw selection changes ─────────── */
   useEffect(() => {
     if (!selectedRawId || inputType !== 'raw_dataset') return
+    let cancelled = false
     setDetail(null)
+    setProcessedDetail(null)
+    setError(null)
     getDataset(selectedRawId)
       .then((d) => {
+        if (cancelled) return
         setDetail(d)
+        const restored = restoredPcaConfigRef.current
+        if (restored) {
+          restoredPcaConfigRef.current = null
+          setSelectedFeatures(restored.features)
+          setNComponents(restored.nComponents)
+          return
+        }
         const roles: Record<string, string> = JSON.parse(d.column_roles || '{}')
         const sensors = Object.entries(roles).filter(([, r]) => r === 'sensor').map(([c]) => c)
         setSelectedFeatures(sensors)
-        setNComponents(Math.min(4, Math.min(d.row_count, sensors.length)))
+        setNComponents(Math.max(2, Math.min(4, Math.min(d.row_count, sensors.length))))
         setPhase('configuring')
       })
-      .catch(() => { setPhase('error') })
+      .catch(() => { if (!cancelled) setPhase('error') })
+    return () => { cancelled = true }
   }, [selectedRawId, inputType])
 
   /* ── Load processed datasets when switching to processed ────── */
   useEffect(() => {
     if (inputType !== 'processed_dataset' || !selectedRawId) return
-    listProcessedDatasets(selectedRawId)
-      .then((list) => {
+    let cancelled = false
+    setProcessedList([])
+    setSelectedProcessedId(null)
+    setProcessedDetail(null)
+    setError(null)
+
+    Promise.all([listProcessedDatasets(selectedRawId), getDataset(selectedRawId)])
+      .then(([list, d]) => {
+        if (cancelled) return
+        setDetail(d)
         setProcessedList(list)
+        const roles: Record<string, string> = JSON.parse(d.column_roles || '{}')
+        const sensors = Object.entries(roles).filter(([, r]) => r === 'sensor').map(([c]) => c)
+
         if (list.length > 0) {
-          setSelectedProcessedId(list[0].id)
-          // Load the source dataset detail to get sensor info
-          getDataset(selectedRawId)
-            .then((d) => {
-              setDetail(d)
-              const roles: Record<string, string> = JSON.parse(d.column_roles || '{}')
-              const sensors = Object.entries(roles).filter(([, r]) => r === 'sensor').map(([c]) => c)
-              // Use selected_features from the processed dataset
-              const procFeats: string[] = (() => {
-                try { return JSON.parse(list[0].selected_features) } catch { return sensors }
-              })()
-              setSelectedFeatures(procFeats)
-              setNComponents(Math.min(4, Math.min(d.row_count, procFeats.length)))
-              setPhase('configuring')
-            })
-            .catch(() => { setPhase('error') })
+          const restoredId = restoredProcessedIdRef.current
+          restoredProcessedIdRef.current = null
+          const target = (restoredId ? list.find((p) => p.id === restoredId) : undefined) ?? list[0]
+          setSelectedProcessedId(target.id)
+          if (!restoredId) {
+            const procFeats: string[] = (() => {
+              try { return JSON.parse(target.selected_features) } catch { return sensors }
+            })()
+            setSelectedFeatures(procFeats)
+            setNComponents(Math.max(2, Math.min(4, Math.min(target.row_count, procFeats.length))))
+            setPhase('configuring')
+          }
         } else {
+          restoredProcessedIdRef.current = null
+          setSelectedFeatures(sensors)
           setPhase('idle')
         }
       })
-      .catch(() => { setHistoryLoading(false) })
+      .catch(() => { if (!cancelled) setPhase('error') })
+    return () => { cancelled = true }
   }, [inputType, selectedRawId])
 
   /* ── Update features when processed selection changes ───────── */
@@ -222,14 +276,33 @@ export default function PCAPage() {
     if (inputType !== 'processed_dataset' || !selectedProcessedId || processedList.length === 0) return
     const proc = processedList.find((p) => p.id === selectedProcessedId)
     if (!proc) return
-    const feats: string[] = (() => { try { return JSON.parse(proc.selected_features) } catch { return [] } })()
-    setSelectedFeatures(feats)
-    setNComponents(Math.min(4, Math.min(proc.row_count, feats.length)))
+    let cancelled = false
+    const restored = restoredPcaConfigRef.current
+    if (restored) {
+      restoredPcaConfigRef.current = null
+      setSelectedFeatures(restored.features)
+      setNComponents(restored.nComponents)
+    } else {
+      const feats: string[] = (() => { try { return JSON.parse(proc.selected_features) } catch { return [] } })()
+      setSelectedFeatures(feats)
+      setNComponents((prev) => {
+        const maxC = Math.min(proc.row_count, feats.length)
+        return maxC >= 2 ? Math.max(2, Math.min(prev, maxC)) : 2
+      })
+    }
     // Fetch the processed dataset detail to display its preprocessing config
     getProcessedDetail(selectedProcessedId)
-      .then((d) => setProcessedDetail(d))
-      .catch(() => setProcessedDetail(null))
+      .then((d) => { if (!cancelled) setProcessedDetail(d) })
+      .catch(() => { if (!cancelled) setProcessedDetail(null) })
+    return () => { cancelled = true }
   }, [selectedProcessedId, processedList, inputType])
+
+  /* ── Clamp nComponents when selected features / samples change ─ */
+  useEffect(() => {
+    if (maxComponents >= 2) {
+      setNComponents((n) => (Number.isFinite(n) ? Math.max(2, Math.min(n, maxComponents)) : 2))
+    }
+  }, [maxComponents])
 
   /* ── Load experiment history ────────────────────────────────── */
   const refreshHistory = useCallback(async () => {
@@ -246,6 +319,7 @@ export default function PCAPage() {
 
   /* ── Run PCA ────────────────────────────────────────────────── */
   const handleRun = useCallback(async (save: boolean) => {
+    if (!canRun) return
     const inputId = inputType === 'raw_dataset' ? selectedRawId : selectedProcessedId
     if (!inputId) return
     setRunning(true)
@@ -273,7 +347,7 @@ export default function PCAPage() {
     } finally {
       setRunning(false)
     }
-  }, [inputType, selectedRawId, selectedProcessedId, nComponents, selectedFeatures, experimentName, refreshHistory])
+  }, [canRun, inputType, selectedRawId, selectedProcessedId, nComponents, selectedFeatures, experimentName, refreshHistory])
 
   /* ── Load saved experiment ──────────────────────────────────── */
   const handleLoadExperiment = useCallback(async (id: string) => {
@@ -285,16 +359,22 @@ export default function PCAPage() {
       setPhase('results')
       setIsLoadedExperiment(true)   // result came from history, not a run
 
-      // ── Restore the loaded experiment's original configuration ──
-      // This ensures the input selector reflects what was actually
-      // analysed and that "Reconfigure" returns to the experiment's
-      // original settings rather than the stale pre-load state.
+      restoredPcaConfigRef.current = {
+        features:    r.feature_columns ?? [],
+        nComponents: r.n_components,
+      }
       if (r.input_type === 'raw_dataset') {
         setInputType('raw_dataset')
         setSelectedRawId(r.input_id)
       } else {
+        restoredProcessedIdRef.current = r.input_id
         setInputType('processed_dataset')
         setSelectedProcessedId(r.input_id)
+        try {
+          const procDetail = await getProcessedDetail(r.input_id)
+          setProcessedDetail(procDetail)
+          setSelectedRawId(procDetail.source_dataset_id)
+        } catch { /* ignore */ }
       }
       if (r.feature_columns && r.feature_columns.length > 0) {
         setSelectedFeatures(r.feature_columns)
@@ -308,6 +388,19 @@ export default function PCAPage() {
       setRunning(false)
     }
   }, [])
+
+  /* ── Deep-link reopen via ?experiment=<uuid> (NO recalculation) ─ */
+  const deepLinkExpId = searchParams.get('experiment')
+  useEffect(() => {
+    if (!deepLinkExpId || deepLinkHandledRef.current === deepLinkExpId) return
+    deepLinkHandledRef.current = deepLinkExpId
+    if (!UUID_RE.test(deepLinkExpId)) {
+      setError(`Invalid PCA experiment identifier "${deepLinkExpId}" in URL.`)
+      setPhase('error')
+      return
+    }
+    handleLoadExperiment(deepLinkExpId)
+  }, [deepLinkExpId, handleLoadExperiment])
 
   /* ── Delete experiment ─────────────────────────────────────── */
   const handleDeleteExperiment = useCallback(async (id: string) => {
@@ -385,6 +478,20 @@ export default function PCAPage() {
         </div>
       )}
 
+      {running && !result && (
+        <div className="border border-surface-border bg-brand-white p-6 flex items-center gap-3">
+          <SpinnerIcon className="w-4 h-4 animate-spin text-forest-900" />
+          <p className="text-sm text-text-secondary">Loading saved PCA experiment…</p>
+        </div>
+      )}
+
+      {!listLoading && datasets.length === 0 && phase === 'error' && error && (
+        <div className="flex items-start gap-2 px-4 py-3 bg-red-50 border border-red-200 rounded-sm">
+          <WarnIcon className="w-4 h-4 text-red-500 shrink-0 mt-0.5" />
+          <p className="text-sm text-red-700">{error}</p>
+        </div>
+      )}
+
       {!listLoading && datasets.length > 0 && (
         <div className="grid lg:grid-cols-5 gap-6">
 
@@ -394,27 +501,41 @@ export default function PCAPage() {
             {/* Input type selector */}
             <InputTypeSelector
               inputType={inputType}
-              onInputType={(t) => { setInputType(t); setResult(null); setPhase('configuring') }}
+              onInputType={(t) => {
+                setInputType(t)
+                setResult(null)
+                setError(null)
+                setPhase(t === 'raw_dataset' && detail ? 'configuring' : 'idle')
+              }}
               datasets={datasets}
               selectedRawId={selectedRawId}
-              onSelectRaw={setSelectedRawId}
+              onSelectRaw={(id) => {
+                setResult(null)
+                setSelectedRawId(id)
+              }}
               processedList={processedList}
               selectedProcessedId={selectedProcessedId}
-              onSelectProcessed={setSelectedProcessedId}
+              onSelectProcessed={(id) => {
+                setResult(null)
+                setSelectedProcessedId(id)
+              }}
             />
 
             {/* Config panel */}
-            {phase !== 'results' && detail && (
+            {phase !== 'results' && detail && (inputType === 'raw_dataset' || hasValidInput) && (
               <ConfigPanel
                 sensorColumns={sensorColumns}
                 selectedFeatures={selectedFeatures}
                 columnUnits={columnUnits}
                 categoryColumns={categoryColumns}
+                actualSampleCount={actualSampleCount}
                 nComponents={nComponents}
                 maxComponents={maxComponents}
+                componentsValid={componentsValid}
                 experimentName={experimentName}
                 inputType={inputType}
                 processedDetail={processedDetail}
+                canRun={canRun}
                 onToggleFeature={toggleFeature}
                 onToggleAll={toggleAll}
                 onNComponents={setNComponents}
@@ -497,43 +618,73 @@ function InputTypeSelector({
 
         {/* Raw dataset selector */}
         {inputType === 'raw_dataset' && (
-          <select
-            value={selectedRawId ?? ''}
-            onChange={(e) => onSelectRaw(e.target.value)}
-            className="w-full text-sm border border-surface-border bg-brand-white text-text-primary
-                       rounded-sm px-3 py-2 focus:outline-none focus:border-forest-900/40 cursor-pointer"
-          >
-            {datasets.map((ds) => (
-              <option key={ds.id} value={ds.id}>
-                {ds.original_filename} — {ds.row_count} rows · {ds.sensor_column_count} variables
-                {ds.measurement_type ? ` · ${MEASUREMENT_LABELS[ds.measurement_type] ?? ds.measurement_type}` : ''}
-              </option>
-            ))}
-          </select>
+          <div>
+            <label className="text-xs text-text-muted uppercase tracking-[0.1em] block mb-1.5">
+              Dataset
+            </label>
+            <select
+              value={selectedRawId ?? ''}
+              onChange={(e) => onSelectRaw(e.target.value)}
+              className="w-full text-sm border border-surface-border bg-brand-white text-text-primary
+                         rounded-sm px-3 py-2 focus:outline-none focus:border-forest-900/40 cursor-pointer"
+            >
+              {datasets.map((ds) => (
+                <option key={ds.id} value={ds.id}>
+                  {ds.original_filename} — {ds.row_count} rows · {ds.sensor_column_count} variables
+                  {ds.measurement_type ? ` · ${MEASUREMENT_LABELS[ds.measurement_type] ?? ds.measurement_type}` : ''}
+                </option>
+              ))}
+            </select>
+          </div>
         )}
 
         {/* Processed dataset selector */}
         {inputType === 'processed_dataset' && (
           <>
-            <select
-              value={selectedProcessedId ?? ''}
-              onChange={(e) => onSelectProcessed(e.target.value)}
-              className="w-full text-sm border border-surface-border bg-brand-white text-text-primary
-                         rounded-sm px-3 py-2 focus:outline-none focus:border-forest-900/40 cursor-pointer"
-            >
-              {processedList.length === 0 ? (
-                <option value="">No processed datasets available — run Preprocessing Studio first</option>
-              ) : (
-                processedList.map((p) => (
-                  <option key={p.id} value={p.id}>
-                    {prettyDatasetName(p.source_filename)} | {scalerLabel(p.scaler_type)} | {p.row_count} samples | {new Date(p.created_at).toLocaleDateString('en-US', { month: 'short', day: 'numeric' })} | {new Date(p.created_at).toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit', hour12: false })}
+            <div>
+              <label className="text-xs text-text-muted uppercase tracking-[0.1em] block mb-1.5">
+                Source Dataset
+              </label>
+              <select
+                value={selectedRawId ?? ''}
+                onChange={(e) => onSelectRaw(e.target.value)}
+                className="w-full text-sm border border-surface-border bg-brand-white text-text-primary
+                           rounded-sm px-3 py-2 focus:outline-none focus:border-forest-900/40 cursor-pointer"
+              >
+                {datasets.map((ds) => (
+                  <option key={ds.id} value={ds.id}>
+                    {ds.original_filename} — {ds.row_count} rows · {ds.sensor_column_count} variables
+                    {ds.measurement_type ? ` · ${MEASUREMENT_LABELS[ds.measurement_type] ?? ds.measurement_type}` : ''}
                   </option>
-                ))
-              )}
-            </select>
+                ))}
+              </select>
+            </div>
+            <div>
+              <label className="text-xs text-text-muted uppercase tracking-[0.1em] block mb-1.5">
+                Processed Version
+              </label>
+              <select
+                value={selectedProcessedId ?? ''}
+                onChange={(e) => onSelectProcessed(e.target.value)}
+                disabled={processedList.length === 0}
+                className="w-full text-sm border border-surface-border bg-brand-white text-text-primary
+                           rounded-sm px-3 py-2 focus:outline-none focus:border-forest-900/40 cursor-pointer
+                           disabled:opacity-60 disabled:cursor-not-allowed"
+              >
+                {processedList.length === 0 ? (
+                  <option value="">No processed datasets available — run Preprocessing Studio first</option>
+                ) : (
+                  processedList.map((p) => (
+                    <option key={p.id} value={p.id}>
+                      {prettyDatasetName(p.source_filename)} | {scalerLabel(p.scaler_type)} | {p.row_count} samples | {new Date(p.created_at).toLocaleDateString('en-US', { month: 'short', day: 'numeric' })} | {new Date(p.created_at).toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit', hour12: false })}
+                    </option>
+                  ))
+                )}
+              </select>
+            </div>
             {processedList.length === 0 && (
               <p className="text-xs text-amber-700">
-                Process this dataset in Preprocessing Studio to create a scaled input for PCA.
+                Process this dataset in Preprocessing Studio to create a scaled input for PCA, or select another source dataset above.
               </p>
             )}
           </>
@@ -548,7 +699,8 @@ function InputTypeSelector({
 ═════════════════════════════════════════════════════════════════ */
 function ConfigPanel({
   sensorColumns, selectedFeatures, columnUnits, categoryColumns,
-  nComponents, maxComponents, experimentName, inputType, processedDetail,
+  actualSampleCount, nComponents, maxComponents, componentsValid,
+  experimentName, inputType, processedDetail, canRun,
   onToggleFeature, onToggleAll, onNComponents, onExperimentName,
   onRun, onSave, running,
 }: {
@@ -556,21 +708,25 @@ function ConfigPanel({
   selectedFeatures:  string[]
   columnUnits:       Record<string, string>
   categoryColumns:   string[]
+  actualSampleCount: number | null
   nComponents:       number
   maxComponents:     number
-  experimentName:     string
+  componentsValid:   boolean
+  experimentName:    string
   inputType:         InputType
   processedDetail:   ProcessedDatasetDetail | null
+  canRun:            boolean
   onToggleFeature:   (col: string) => void
   onToggleAll:       () => void
   onNComponents:     (n: number) => void
-  onExperimentName:   (name: string) => void
-  onRun:              () => void
-  onSave:             () => void
-  running:            boolean
+  onExperimentName:  (name: string) => void
+  onRun:             () => void
+  onSave:            () => void
+  running:           boolean
 }) {
   const allSelected = selectedFeatures.length === sensorColumns.length
-  const canRun = selectedFeatures.length >= 2 && nComponents >= 2 && !running
+  const sampleLabel = actualSampleCount ?? '—'
+  const sliderMax   = Math.max(2, maxComponents)
 
   return (
     <div className="border border-surface-border bg-brand-white">
@@ -636,24 +792,40 @@ function ConfigPanel({
         <div>
           <label className="text-xs font-medium text-text-muted uppercase tracking-[0.1em] block mb-2">
             Number of Principal Components
+            <span className="normal-case font-normal ml-1">
+              (2–{maxComponents >= 2 ? maxComponents : '—'}, min of {sampleLabel} samples and {selectedFeatures.length} selected variables)
+            </span>
           </label>
           <div className="flex items-center gap-3">
             <input
-              type="range" min={2} max={maxComponents} step={1}
-              value={Math.min(nComponents, maxComponents)}
-              onChange={(e) => onNComponents(parseInt(e.target.value))}
-              className="flex-1 accent-forest-900"
+              type="range" min={2} max={sliderMax} step={1}
+              disabled={maxComponents < 2}
+              value={Math.max(2, Math.min(Number.isFinite(nComponents) ? nComponents : 2, sliderMax))}
+              onChange={(e) => onNComponents(parseInt(e.target.value, 10))}
+              className="flex-1 accent-forest-900 disabled:opacity-40"
             />
             <input
-              type="number" min={2} max={maxComponents}
-              value={nComponents}
-              onChange={(e) => onNComponents(Math.max(2, Math.min(maxComponents, parseInt(e.target.value) || 2)))}
-              className="w-20 text-sm border border-surface-border rounded-sm px-3 py-1.5
-                         bg-brand-white text-text-primary text-center font-mono
-                         focus:outline-none focus:border-forest-900/40"
+              type="number" min={2} max={sliderMax} step={1}
+              disabled={maxComponents < 2}
+              value={Number.isNaN(nComponents) ? '' : nComponents}
+              onChange={(e) => {
+                const raw = e.target.value.trim()
+                onNComponents(raw === '' ? Number.NaN : Number(raw))
+              }}
+              className={[
+                'w-20 text-sm border rounded-sm px-3 py-1.5 bg-brand-white text-text-primary text-center font-mono focus:outline-none',
+                componentsValid || maxComponents < 2
+                  ? 'border-surface-border focus:border-forest-900/40'
+                  : 'border-red-400 focus:border-red-500',
+              ].join(' ')}
             />
             <span className="text-xs text-text-muted">max {maxComponents}</span>
           </div>
+          {maxComponents >= 2 && !componentsValid && (
+            <p className="text-xs text-red-700 mt-1.5">
+              Number of components must be an integer between 2 and {maxComponents}.
+            </p>
+          )}
         </div>
 
         {/* Experiment name */}
@@ -697,7 +869,10 @@ function ConfigPanel({
                      : <><SaveIcon className="w-4 h-4" />Run & Save</>}
           </button>
           {selectedFeatures.length < 2 && (
-            <p className="text-xs text-amber-700">Select at least 2 features.</p>
+            <p className="text-xs text-red-700">Select at least 2 features.</p>
+          )}
+          {actualSampleCount !== null && actualSampleCount < 2 && (
+            <p className="text-xs text-red-700">At least 2 samples are required.</p>
           )}
         </div>
       </div>

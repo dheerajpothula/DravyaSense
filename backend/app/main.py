@@ -19,10 +19,16 @@ from app.routers import datasets
 from app.routers import preprocessing
 from app.routers import pca
 from app.routers import tsne
+from app.routers import compare
+from app.routers import evaluation
+from app.routers import history
+from app.routers import insights
 import app.models.dataset  # noqa: F401 — ensures table is registered with Base.metadata
 import app.models.processed_dataset  # noqa: F401
 import app.models.pca_experiment  # noqa: F401
 import app.models.tsne_experiment  # noqa: F401
+import app.models.comparison_snapshot  # noqa: F401
+import app.models.evaluation_experiment  # noqa: F401
 
 # ── Logging ──────────────────────────────────────────────────────
 logging.basicConfig(
@@ -76,7 +82,10 @@ app.include_router(datasets.router)
 app.include_router(preprocessing.router)
 app.include_router(pca.router)
 app.include_router(tsne.router)
+app.include_router(compare.router)
+app.include_router(evaluation.router)
+app.include_router(history.router)
+app.include_router(insights.router)
 
 # Future routers (added as each module is implemented):
-# app.include_router(evaluation.router)
 # app.include_router(reports.router)

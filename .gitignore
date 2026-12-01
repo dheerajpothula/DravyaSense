@@ -24,7 +24,9 @@ build/
 
 # ── Database (local dev) ──────────────────────────────────────────
 backend/data/*.db
+backend/data/*.db.*
 backend/data/*.sqlite
+backend/data/*.sqlite.*
 
 # ── Uploaded files ────────────────────────────────────────────────
 backend/uploads/*

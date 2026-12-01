@@ -7,6 +7,10 @@ import DataExplorerPage from './pages/datasets/DataExplorerPage'
 import PreprocessingPage from './pages/preprocessing/PreprocessingPage'
 import PCAPage from './pages/pca/PCAPage'
 import TSNEPage from './pages/tsne/TSNEPage'
+import ComparePage from './pages/compare/ComparePage'
+import EvaluationPage from './pages/evaluation/EvaluationPage'
+import HistoryPage from './pages/history/HistoryPage'
+import InsightsPage from './pages/insights/InsightsPage'
 import ScrollToTop from './components/ScrollToTop'
 
 function App() {
@@ -28,10 +32,10 @@ function App() {
         <Route path="preprocess" element={<PreprocessingPage />} />
         <Route path="pca"        element={<PCAPage />} />
         <Route path="tsne"       element={<TSNEPage />} />
-        {/* <Route path="compare"    element={<ComparePage />} /> */}
-        {/* <Route path="evaluation" element={<EvaluationPage />} /> */}
-        {/* <Route path="history"    element={<HistoryPage />} /> */}
-        {/* <Route path="insights"   element={<InsightsPage />} /> */}
+        <Route path="compare"    element={<ComparePage />} />
+        <Route path="evaluation" element={<EvaluationPage />} />
+        <Route path="history"    element={<HistoryPage />} />
+        <Route path="insights"   element={<InsightsPage />} />
         {/* <Route path="settings"   element={<SettingsPage />} /> */}
       </Route>
     </Routes>

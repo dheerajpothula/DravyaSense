@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useSearchParams } from 'react-router-dom'
 import {
   type DatasetDetail,
   type DatasetSummary,
@@ -95,6 +96,19 @@ const DEFAULT_RANDOM_STATE       = 42
 const DEFAULT_METRIC             = 'euclidean'
 const DEFAULT_INIT               = 'pca' as const
 
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
+
+interface RestoredTsneConfig {
+  features:     string[]
+  nComponents:  2 | 3
+  perplexity:   number
+  learningRate: number
+  maxIter:      number
+  randomState:  number
+  metric:       string
+  initMethod:   'pca' | 'random'
+}
+
 /* ─────────────────────────────────────────────────────────────────
    Phase
 ───────────────────────────────────────────────────────────────── */
@@ -151,7 +165,11 @@ export default function TSNEPage() {
   const resultsSectionRef = useRef<HTMLDivElement>(null)
   // Set to true by handleRun/handleLoadExperiment immediately before
   // setPhase('results') so the post-render effect can consume it once.
-  const pendingScrollRef = useRef(false)
+  const [searchParams] = useSearchParams()
+  const deepLinkHandledRef     = useRef<string | null>(null)
+  const pendingScrollRef       = useRef(false)
+  const restoredProcessedIdRef = useRef<string | null>(null)
+  const restoredTsneConfigRef  = useRef<RestoredTsneConfig | null>(null)
 
   /* ── Smooth-scroll to results top after a run or load ───────── */
   useEffect(() => {
@@ -162,11 +180,9 @@ export default function TSNEPage() {
     const el = resultsSectionRef.current
     if (!el) return
 
-    // The Dashboard scroll container is <main class="overflow-y-auto">.
-    // scrollIntoView scrolls the nearest scrollable ancestor — that is
-    // <main>, not window — so this correctly positions the results heading
-    // near the top of the visible content area without touching window.
-    el.scrollIntoView({ behavior: 'smooth', block: 'start' })
+    // Use instant (not smooth) so the scroll completes in a single frame
+    // before any subsequent layout change can displace the viewport.
+    el.scrollIntoView({ behavior: 'instant', block: 'start' })
   })
 
   /* ── Derived values ──────────────────────────────────────────── */
@@ -187,18 +203,60 @@ export default function TSNEPage() {
     try { return JSON.parse(detail.column_units) } catch { return {} }
   }, [detail])
 
+  const activeProcessed = useMemo(
+    () => processedList.find((p) => p.id === selectedProcessedId) ?? null,
+    [processedList, selectedProcessedId]
+  )
+
+  const actualSampleCount = useMemo(() => {
+    if (inputType === 'processed_dataset') {
+      return processedDetail?.row_count ?? activeProcessed?.row_count ?? null
+    }
+    return detail?.row_count ?? null
+  }, [inputType, processedDetail, activeProcessed, detail])
+
   // Max valid perplexity = n_samples - 1
   const maxPerplexity = useMemo(() => {
-    if (!detail) return 59
-    return Math.max(1, detail.row_count - 1)
-  }, [detail])
+    if (actualSampleCount === null) return 59
+    return Math.max(1, actualSampleCount - 1)
+  }, [actualSampleCount])
+
+  const hasValidInput = inputType === 'raw_dataset'
+    ? !!selectedRawId && !!detail
+    : !!selectedProcessedId && processedList.some((p) => p.id === selectedProcessedId)
+
+  const sampleCountValid = actualSampleCount !== null && actualSampleCount >= 2
+  const featuresValid    = selectedFeatures.length >= 2
+  const perplexityValid  =
+    sampleCountValid &&
+    Number.isFinite(perplexity) &&
+    perplexity >= 1 &&
+    perplexity < (actualSampleCount as number)
+  const lrValid          =
+    lrMode === 'auto' || (Number.isFinite(learningRate) && learningRate > 0)
+  const maxIterValid     =
+    Number.isInteger(maxIter) && maxIter >= 250 && maxIter <= 2000
+  const seedValid        =
+    Number.isInteger(randomState) && randomState >= 0
+
+  const canRun =
+    hasValidInput &&
+    sampleCountValid &&
+    featuresValid &&
+    perplexityValid &&
+    lrValid &&
+    maxIterValid &&
+    seedValid &&
+    !running
 
   /* ── Load dataset list ──────────────────────────────────────── */
   useEffect(() => {
+    const hasDeepLink = !!new URLSearchParams(window.location.search).get('experiment')
     listDatasets()
       .then((list) => {
         setDatasets(list)
         setListLoading(false)
+        if (hasDeepLink) return
         // Prefer Magnolia Electronic Tongue — same logic as PCA module
         const preferred =
           list.find((d) =>
@@ -216,46 +274,83 @@ export default function TSNEPage() {
   /* ── Load dataset detail when raw selection changes ─────────── */
   useEffect(() => {
     if (!selectedRawId || inputType !== 'raw_dataset') return
+    let cancelled = false
     setDetail(null)
+    setProcessedDetail(null)
+    setError(null)
     getDataset(selectedRawId)
       .then((d) => {
+        if (cancelled) return
         setDetail(d)
+        const restored = restoredTsneConfigRef.current
+        if (restored) {
+          restoredTsneConfigRef.current = null
+          setSelectedFeatures(restored.features)
+          setNComponents(restored.nComponents)
+          setPerplexity(restored.perplexity)
+          setLrMode('manual')
+          setLearningRate(restored.learningRate)
+          setMaxIter(restored.maxIter)
+          setRandomState(restored.randomState)
+          setMetric(restored.metric)
+          setInitMethod(restored.initMethod)
+          return
+        }
         const roles: Record<string, string> = JSON.parse(d.column_roles || '{}')
         const sensors = Object.entries(roles).filter(([, r]) => r === 'sensor').map(([c]) => c)
         setSelectedFeatures(sensors)
         // Clamp perplexity to valid range for new dataset
-        setPerplexity((prev) => Math.min(prev, Math.max(1, d.row_count - 1)))
+        const maxP = Math.max(1, d.row_count - 1)
+        setPerplexity((prev) =>
+          Number.isFinite(prev) ? Math.max(1, Math.min(prev, maxP)) : Math.min(DEFAULT_PERPLEXITY, maxP)
+        )
         setPhase('configuring')
       })
-      .catch(() => { setPhase('error') })
+      .catch(() => { if (!cancelled) setPhase('error') })
+    return () => { cancelled = true }
   }, [selectedRawId, inputType])
 
   /* ── Load processed datasets when switching to processed ────── */
   useEffect(() => {
     if (inputType !== 'processed_dataset' || !selectedRawId) return
-    listProcessedDatasets(selectedRawId)
-      .then((list) => {
+    let cancelled = false
+    setProcessedList([])
+    setSelectedProcessedId(null)
+    setProcessedDetail(null)
+    setError(null)
+
+    Promise.all([listProcessedDatasets(selectedRawId), getDataset(selectedRawId)])
+      .then(([list, d]) => {
+        if (cancelled) return
+        setDetail(d)
         setProcessedList(list)
+        const roles: Record<string, string> = JSON.parse(d.column_roles || '{}')
+        const sensors = Object.entries(roles).filter(([, r]) => r === 'sensor').map(([c]) => c)
+
         if (list.length > 0) {
-          setSelectedProcessedId(list[0].id)
-          getDataset(selectedRawId)
-            .then((d) => {
-              setDetail(d)
-              const roles: Record<string, string> = JSON.parse(d.column_roles || '{}')
-              const sensors = Object.entries(roles).filter(([, r]) => r === 'sensor').map(([c]) => c)
-              const procFeats: string[] = (() => {
-                try { return JSON.parse(list[0].selected_features) } catch { return sensors }
-              })()
-              setSelectedFeatures(procFeats)
-              setPerplexity((prev) => Math.min(prev, Math.max(1, d.row_count - 1)))
-              setPhase('configuring')
-            })
-            .catch(() => { setPhase('error') })
+          const restoredId = restoredProcessedIdRef.current
+          restoredProcessedIdRef.current = null
+          const target = (restoredId ? list.find((p) => p.id === restoredId) : undefined) ?? list[0]
+          setSelectedProcessedId(target.id)
+          if (!restoredId) {
+            const procFeats: string[] = (() => {
+              try { return JSON.parse(target.selected_features) } catch { return sensors }
+            })()
+            setSelectedFeatures(procFeats)
+            const maxP = Math.max(1, target.row_count - 1)
+            setPerplexity((prev) =>
+              Number.isFinite(prev) ? Math.max(1, Math.min(prev, maxP)) : Math.min(DEFAULT_PERPLEXITY, maxP)
+            )
+            setPhase('configuring')
+          }
         } else {
+          restoredProcessedIdRef.current = null
+          setSelectedFeatures(sensors)
           setPhase('idle')
         }
       })
-      .catch(() => {})
+      .catch(() => { if (!cancelled) setPhase('error') })
+    return () => { cancelled = true }
   }, [inputType, selectedRawId])
 
   /* ── Update features when processed selection changes ───────── */
@@ -263,12 +358,42 @@ export default function TSNEPage() {
     if (inputType !== 'processed_dataset' || !selectedProcessedId || processedList.length === 0) return
     const proc = processedList.find((p) => p.id === selectedProcessedId)
     if (!proc) return
+    let cancelled = false
+    const restored = restoredTsneConfigRef.current
+    if (restored) {
+      restoredTsneConfigRef.current = null
+      setSelectedFeatures(restored.features)
+      setNComponents(restored.nComponents)
+      setPerplexity(restored.perplexity)
+      setLrMode('manual')
+      setLearningRate(restored.learningRate)
+      setMaxIter(restored.maxIter)
+      setRandomState(restored.randomState)
+      setMetric(restored.metric)
+      setInitMethod(restored.initMethod)
+      getProcessedDetail(selectedProcessedId)
+        .then((d) => { if (!cancelled) setProcessedDetail(d) })
+        .catch(() => { if (!cancelled) setProcessedDetail(null) })
+      return () => { cancelled = true }
+    }
+
     const feats: string[] = (() => { try { return JSON.parse(proc.selected_features) } catch { return [] } })()
     setSelectedFeatures(feats)
-    setPerplexity((prev) => Math.min(prev, Math.max(1, proc.row_count - 1)))
+    setPerplexity((prev) => {
+      const maxP = Math.max(1, proc.row_count - 1)
+      return Number.isFinite(prev) ? Math.max(1, Math.min(prev, maxP)) : Math.min(DEFAULT_PERPLEXITY, maxP)
+    })
     getProcessedDetail(selectedProcessedId)
-      .then((d) => setProcessedDetail(d))
-      .catch(() => setProcessedDetail(null))
+      .then((d) => {
+        if (cancelled) return
+        setProcessedDetail(d)
+        const maxP = Math.max(1, d.row_count - 1)
+        setPerplexity((prev) =>
+          Number.isFinite(prev) ? Math.max(1, Math.min(prev, maxP)) : Math.min(DEFAULT_PERPLEXITY, maxP)
+        )
+      })
+      .catch(() => { if (!cancelled) setProcessedDetail(null) })
+    return () => { cancelled = true }
   }, [selectedProcessedId, processedList, inputType])
 
   /* ── Load experiment history ────────────────────────────────── */
@@ -286,6 +411,7 @@ export default function TSNEPage() {
 
   /* ── Run t-SNE ──────────────────────────────────────────────── */
   const handleRun = useCallback(async (save: boolean) => {
+    if (!canRun) return
     const inputId = inputType === 'raw_dataset' ? selectedRawId : selectedProcessedId
     if (!inputId) return
     setRunning(true)
@@ -310,10 +436,12 @@ export default function TSNEPage() {
 
     try {
       const r = save ? await saveTsne(req) : await runTsne(req)
+      // Await history refresh before revealing results so the layout
+      // above the results section is fully settled before we scroll.
+      if (save) await refreshHistory()
       setResult(r)
       pendingScrollRef.current = true
       setPhase('results')
-      if (save) refreshHistory()
     } catch (err) {
       const msg = err instanceof TsneApiError ? err.message : 't-SNE computation failed.'
       setError(msg)
@@ -322,7 +450,7 @@ export default function TSNEPage() {
       setRunning(false)
     }
   }, [
-    inputType, selectedRawId, selectedProcessedId,
+    canRun, inputType, selectedRawId, selectedProcessedId,
     nComponents, perplexity, lrMode, learningRate,
     maxIter, randomState, metric, initMethod,
     selectedFeatures, experimentName, refreshHistory,
@@ -339,14 +467,28 @@ export default function TSNEPage() {
       setPhase('results')
       setIsLoadedExperiment(true)
 
-      // Restore original configuration so Reconfigure returns to the
-      // exact settings that produced this experiment.
+      restoredTsneConfigRef.current = {
+        features:     r.feature_columns ?? [],
+        nComponents:  r.n_components === 3 ? 3 : 2,
+        perplexity:   r.perplexity,
+        learningRate: r.learning_rate,
+        maxIter:      r.max_iter,
+        randomState:  r.random_state,
+        metric:       r.metric,
+        initMethod:   r.init === 'random' ? 'random' : 'pca',
+      }
       if (r.input_type === 'raw_dataset') {
         setInputType('raw_dataset')
         setSelectedRawId(r.input_id)
       } else {
+        restoredProcessedIdRef.current = r.input_id
         setInputType('processed_dataset')
         setSelectedProcessedId(r.input_id)
+        try {
+          const procDetail = await getProcessedDetail(r.input_id)
+          setProcessedDetail(procDetail)
+          setSelectedRawId(procDetail.source_dataset_id)
+        } catch { /* ignore */ }
       }
       if (r.feature_columns && r.feature_columns.length > 0) {
         setSelectedFeatures(r.feature_columns)
@@ -367,6 +509,19 @@ export default function TSNEPage() {
       setRunning(false)
     }
   }, [])
+
+  /* ── Deep-link reopen via ?experiment=<uuid> (NO recalculation) ─ */
+  const deepLinkExpId = searchParams.get('experiment')
+  useEffect(() => {
+    if (!deepLinkExpId || deepLinkHandledRef.current === deepLinkExpId) return
+    deepLinkHandledRef.current = deepLinkExpId
+    if (!UUID_RE.test(deepLinkExpId)) {
+      setError(`Invalid t-SNE experiment identifier "${deepLinkExpId}" in URL.`)
+      setPhase('error')
+      return
+    }
+    handleLoadExperiment(deepLinkExpId)
+  }, [deepLinkExpId, handleLoadExperiment])
 
   /* ── Delete experiment ──────────────────────────────────────── */
   const handleDeleteExperiment = useCallback(async (id: string) => {
@@ -434,6 +589,13 @@ export default function TSNEPage() {
         </div>
       )}
 
+      {running && !result && (
+        <div className="border border-surface-border bg-brand-white p-6 flex items-center gap-3">
+          <SpinnerIcon className="w-4 h-4 animate-spin text-forest-900" />
+          <p className="text-sm text-text-secondary">Loading saved t-SNE experiment…</p>
+        </div>
+      )}
+
       {!listLoading && datasets.length > 0 && (
         <div className="grid lg:grid-cols-5 gap-6">
 
@@ -443,34 +605,51 @@ export default function TSNEPage() {
             {/* Input type selector */}
             <InputTypeSelector
               inputType={inputType}
-              onInputType={(t) => { setInputType(t); setResult(null); setPhase('configuring') }}
+              onInputType={(t) => {
+                setInputType(t)
+                setResult(null)
+                setError(null)
+                setPhase(t === 'raw_dataset' && detail ? 'configuring' : 'idle')
+              }}
               datasets={datasets}
               selectedRawId={selectedRawId}
-              onSelectRaw={setSelectedRawId}
+              onSelectRaw={(id) => {
+                setResult(null)
+                setSelectedRawId(id)
+              }}
               processedList={processedList}
               selectedProcessedId={selectedProcessedId}
-              onSelectProcessed={setSelectedProcessedId}
+              onSelectProcessed={(id) => {
+                setResult(null)
+                setSelectedProcessedId(id)
+              }}
             />
 
             {/* Config panel */}
-            {phase !== 'results' && detail && (
+            {phase !== 'results' && detail && (inputType === 'raw_dataset' || hasValidInput) && (
               <ConfigPanel
                 sensorColumns={sensorColumns}
                 selectedFeatures={selectedFeatures}
                 columnUnits={columnUnits}
                 categoryColumns={categoryColumns}
                 nComponents={nComponents}
+                actualSampleCount={actualSampleCount}
                 perplexity={perplexity}
                 maxPerplexity={maxPerplexity}
+                perplexityValid={perplexityValid}
                 lrMode={lrMode}
                 learningRate={learningRate}
+                lrValid={lrValid}
                 maxIter={maxIter}
+                maxIterValid={maxIterValid}
                 randomState={randomState}
+                seedValid={seedValid}
                 metric={metric}
                 initMethod={initMethod}
                 experimentName={experimentName}
                 inputType={inputType}
                 processedDetail={processedDetail}
+                canRun={canRun}
                 onToggleFeature={toggleFeature}
                 onToggleAll={toggleAll}
                 onNComponents={setNComponents}
@@ -559,42 +738,72 @@ function InputTypeSelector({
         </div>
 
         {inputType === 'raw_dataset' && (
-          <select
-            value={selectedRawId ?? ''}
-            onChange={(e) => onSelectRaw(e.target.value)}
-            className="w-full text-sm border border-surface-border bg-brand-white text-text-primary
-                       rounded-sm px-3 py-2 focus:outline-none focus:border-forest-900/40 cursor-pointer"
-          >
-            {datasets.map((ds) => (
-              <option key={ds.id} value={ds.id}>
-                {ds.original_filename} — {ds.row_count} rows · {ds.sensor_column_count} variables
-                {ds.measurement_type ? ` · ${MEASUREMENT_LABELS[ds.measurement_type] ?? ds.measurement_type}` : ''}
-              </option>
-            ))}
-          </select>
+          <div>
+            <label className="text-xs text-text-muted uppercase tracking-[0.1em] block mb-1.5">
+              Dataset
+            </label>
+            <select
+              value={selectedRawId ?? ''}
+              onChange={(e) => onSelectRaw(e.target.value)}
+              className="w-full text-sm border border-surface-border bg-brand-white text-text-primary
+                         rounded-sm px-3 py-2 focus:outline-none focus:border-forest-900/40 cursor-pointer"
+            >
+              {datasets.map((ds) => (
+                <option key={ds.id} value={ds.id}>
+                  {ds.original_filename} — {ds.row_count} rows · {ds.sensor_column_count} variables
+                  {ds.measurement_type ? ` · ${MEASUREMENT_LABELS[ds.measurement_type] ?? ds.measurement_type}` : ''}
+                </option>
+              ))}
+            </select>
+          </div>
         )}
 
         {inputType === 'processed_dataset' && (
           <>
-            <select
-              value={selectedProcessedId ?? ''}
-              onChange={(e) => onSelectProcessed(e.target.value)}
-              className="w-full text-sm border border-surface-border bg-brand-white text-text-primary
-                         rounded-sm px-3 py-2 focus:outline-none focus:border-forest-900/40 cursor-pointer"
-            >
-              {processedList.length === 0 ? (
-                <option value="">No processed datasets available — run Preprocessing Studio first</option>
-              ) : (
-                processedList.map((p) => (
-                  <option key={p.id} value={p.id}>
-                    {prettyDatasetName(p.source_filename)} | {scalerLabel(p.scaler_type)} | {p.row_count} samples | {new Date(p.created_at).toLocaleDateString('en-US', { month: 'short', day: 'numeric' })} | {new Date(p.created_at).toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit', hour12: false })}
+            <div>
+              <label className="text-xs text-text-muted uppercase tracking-[0.1em] block mb-1.5">
+                Source Dataset
+              </label>
+              <select
+                value={selectedRawId ?? ''}
+                onChange={(e) => onSelectRaw(e.target.value)}
+                className="w-full text-sm border border-surface-border bg-brand-white text-text-primary
+                           rounded-sm px-3 py-2 focus:outline-none focus:border-forest-900/40 cursor-pointer"
+              >
+                {datasets.map((ds) => (
+                  <option key={ds.id} value={ds.id}>
+                    {ds.original_filename} — {ds.row_count} rows · {ds.sensor_column_count} variables
+                    {ds.measurement_type ? ` · ${MEASUREMENT_LABELS[ds.measurement_type] ?? ds.measurement_type}` : ''}
                   </option>
-                ))
-              )}
-            </select>
+                ))}
+              </select>
+            </div>
+            <div>
+              <label className="text-xs text-text-muted uppercase tracking-[0.1em] block mb-1.5">
+                Processed Version
+              </label>
+              <select
+                value={selectedProcessedId ?? ''}
+                onChange={(e) => onSelectProcessed(e.target.value)}
+                disabled={processedList.length === 0}
+                className="w-full text-sm border border-surface-border bg-brand-white text-text-primary
+                           rounded-sm px-3 py-2 focus:outline-none focus:border-forest-900/40 cursor-pointer
+                           disabled:opacity-60 disabled:cursor-not-allowed"
+              >
+                {processedList.length === 0 ? (
+                  <option value="">No processed datasets available — run Preprocessing Studio first</option>
+                ) : (
+                  processedList.map((p) => (
+                    <option key={p.id} value={p.id}>
+                      {prettyDatasetName(p.source_filename)} | {scalerLabel(p.scaler_type)} | {p.row_count} samples | {new Date(p.created_at).toLocaleDateString('en-US', { month: 'short', day: 'numeric' })} | {new Date(p.created_at).toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit', hour12: false })}
+                    </option>
+                  ))
+                )}
+              </select>
+            </div>
             {processedList.length === 0 && (
               <p className="text-xs text-amber-700">
-                Process this dataset in Preprocessing Studio to create a scaled input for t-SNE.
+                Process this dataset in Preprocessing Studio to create a scaled input for t-SNE, or select another source dataset above.
               </p>
             )}
           </>
@@ -609,47 +818,53 @@ function InputTypeSelector({
 ═════════════════════════════════════════════════════════════════ */
 function ConfigPanel({
   sensorColumns, selectedFeatures, columnUnits, categoryColumns,
-  nComponents, perplexity, maxPerplexity, lrMode, learningRate,
-  maxIter, randomState, metric, initMethod,
-  experimentName, inputType, processedDetail,
+  nComponents, actualSampleCount, perplexity, maxPerplexity, perplexityValid,
+  lrMode, learningRate, lrValid, maxIter, maxIterValid, randomState, seedValid,
+  metric, initMethod, experimentName, inputType, processedDetail, canRun,
   onToggleFeature, onToggleAll, onNComponents, onPerplexity,
   onLrMode, onLearningRate, onMaxIter, onRandomState,
   onMetric, onInitMethod, onExperimentName,
   onRun, onSave, running,
 }: {
-  sensorColumns:    string[]
-  selectedFeatures: string[]
-  columnUnits:      Record<string, string>
-  categoryColumns:  string[]
-  nComponents:      2 | 3
-  perplexity:       number
-  maxPerplexity:    number
-  lrMode:           LearningRateMode
-  learningRate:     number
-  maxIter:          number
-  randomState:      number
-  metric:           string
-  initMethod:       'pca' | 'random'
-  experimentName:   string
-  inputType:        InputType
-  processedDetail:  ProcessedDatasetDetail | null
-  onToggleFeature:  (col: string) => void
-  onToggleAll:      () => void
-  onNComponents:    (n: 2 | 3) => void
-  onPerplexity:     (v: number) => void
-  onLrMode:         (m: LearningRateMode) => void
-  onLearningRate:   (v: number) => void
-  onMaxIter:        (v: number) => void
-  onRandomState:    (v: number) => void
-  onMetric:         (v: string) => void
-  onInitMethod:     (v: 'pca' | 'random') => void
-  onExperimentName: (v: string) => void
-  onRun:            () => void
-  onSave:           () => void
-  running:          boolean
+  sensorColumns:     string[]
+  selectedFeatures:  string[]
+  columnUnits:       Record<string, string>
+  categoryColumns:   string[]
+  nComponents:       2 | 3
+  actualSampleCount: number | null
+  perplexity:        number
+  maxPerplexity:     number
+  perplexityValid:   boolean
+  lrMode:            LearningRateMode
+  learningRate:      number
+  lrValid:           boolean
+  maxIter:           number
+  maxIterValid:      boolean
+  randomState:       number
+  seedValid:         boolean
+  metric:            string
+  initMethod:        'pca' | 'random'
+  experimentName:    string
+  inputType:         InputType
+  processedDetail:   ProcessedDatasetDetail | null
+  canRun:            boolean
+  onToggleFeature:   (col: string) => void
+  onToggleAll:       () => void
+  onNComponents:     (n: 2 | 3) => void
+  onPerplexity:      (v: number) => void
+  onLrMode:          (m: LearningRateMode) => void
+  onLearningRate:    (v: number) => void
+  onMaxIter:         (v: number) => void
+  onRandomState:     (v: number) => void
+  onMetric:          (v: string) => void
+  onInitMethod:      (v: 'pca' | 'random') => void
+  onExperimentName:  (v: string) => void
+  onRun:             () => void
+  onSave:            () => void
+  running:           boolean
 }) {
   const allSelected = selectedFeatures.length === sensorColumns.length
-  const canRun = selectedFeatures.length >= 2 && !running
+  const sampleLabel = actualSampleCount ?? '—'
 
   return (
     <div className="border border-surface-border bg-brand-white">
@@ -725,28 +940,38 @@ function ConfigPanel({
         <div>
           <label className="text-xs font-medium text-text-muted uppercase tracking-[0.1em] block mb-2">
             Perplexity
-            <span className="normal-case font-normal ml-1 text-text-muted">(must be &lt; {maxPerplexity + 1} samples)</span>
+            <span className="normal-case font-normal ml-1 text-text-muted">(must be &lt; {sampleLabel} samples)</span>
           </label>
           <div className="flex items-center gap-3">
             <input
               type="range" min={1} max={maxPerplexity} step={1}
-              value={Math.min(perplexity, maxPerplexity)}
-              onChange={(e) => onPerplexity(parseInt(e.target.value))}
-              className="flex-1 accent-forest-900"
+              disabled={actualSampleCount !== null && actualSampleCount < 2}
+              value={Math.max(1, Math.min(Number.isFinite(perplexity) ? perplexity : 1, maxPerplexity))}
+              onChange={(e) => onPerplexity(parseInt(e.target.value, 10))}
+              className="flex-1 accent-forest-900 disabled:opacity-40"
             />
             <input
-              type="number" min={1} max={maxPerplexity}
-              value={perplexity}
+              type="number" min={1} max={maxPerplexity} step={1}
+              disabled={actualSampleCount !== null && actualSampleCount < 2}
+              value={Number.isNaN(perplexity) ? '' : perplexity}
               onChange={(e) => {
-                const v = parseInt(e.target.value) || 1
-                onPerplexity(Math.max(1, Math.min(maxPerplexity, v)))
+                const raw = e.target.value.trim()
+                onPerplexity(raw === '' ? Number.NaN : Number(raw))
               }}
-              className="w-20 text-sm border border-surface-border rounded-sm px-3 py-1.5
-                         bg-brand-white text-text-primary text-center font-mono
-                         focus:outline-none focus:border-forest-900/40"
+              className={[
+                'w-20 text-sm border rounded-sm px-3 py-1.5 bg-brand-white text-text-primary text-center font-mono focus:outline-none',
+                perplexityValid
+                  ? 'border-surface-border focus:border-forest-900/40'
+                  : 'border-red-400 focus:border-red-500',
+              ].join(' ')}
             />
             <span className="text-xs text-text-muted">max {maxPerplexity}</span>
           </div>
+          {!perplexityValid && actualSampleCount !== null && actualSampleCount >= 2 && (
+            <p className="text-xs text-red-700 mt-1.5">
+              Perplexity must be between 1 and {maxPerplexity} (strictly less than {actualSampleCount} samples).
+            </p>
+          )}
           <p className="text-[11px] text-text-muted mt-1">
             Typical range: 5–50. Controls effective neighbourhood size.
           </p>
@@ -766,14 +991,25 @@ function ConfigPanel({
               Resolved as max(n_samples / 48, 50). Reported in results.
             </p>
           ) : (
-            <input
-              type="number" min={10} max={1000} step={10}
-              value={learningRate}
-              onChange={(e) => onLearningRate(Math.max(10, parseInt(e.target.value) || 200))}
-              className="w-28 text-sm border border-surface-border rounded-sm px-3 py-1.5
-                         bg-brand-white text-text-primary text-center font-mono
-                         focus:outline-none focus:border-forest-900/40"
-            />
+            <>
+              <input
+                type="number" min={1} max={10000} step={10}
+                value={Number.isNaN(learningRate) ? '' : learningRate}
+                onChange={(e) => {
+                  const raw = e.target.value.trim()
+                  onLearningRate(raw === '' ? Number.NaN : Number(raw))
+                }}
+                className={[
+                  'w-28 text-sm border rounded-sm px-3 py-1.5 bg-brand-white text-text-primary text-center font-mono focus:outline-none',
+                  lrValid
+                    ? 'border-surface-border focus:border-forest-900/40'
+                    : 'border-red-400 focus:border-red-500',
+                ].join(' ')}
+              />
+              {!lrValid && (
+                <p className="text-xs text-red-700 mt-1.5">Learning rate must be a positive number.</p>
+              )}
+            </>
           )}
         </div>
 
@@ -785,19 +1021,28 @@ function ConfigPanel({
           <div className="flex items-center gap-3">
             <input
               type="range" min={250} max={2000} step={50}
-              value={maxIter}
-              onChange={(e) => onMaxIter(parseInt(e.target.value))}
+              value={Math.max(250, Math.min(Number.isFinite(maxIter) ? maxIter : 1000, 2000))}
+              onChange={(e) => onMaxIter(parseInt(e.target.value, 10))}
               className="flex-1 accent-forest-900"
             />
             <input
-              type="number" min={250} max={2000}
-              value={maxIter}
-              onChange={(e) => onMaxIter(Math.max(250, Math.min(2000, parseInt(e.target.value) || 1000)))}
-              className="w-20 text-sm border border-surface-border rounded-sm px-3 py-1.5
-                         bg-brand-white text-text-primary text-center font-mono
-                         focus:outline-none focus:border-forest-900/40"
+              type="number" min={250} max={2000} step={50}
+              value={Number.isNaN(maxIter) ? '' : maxIter}
+              onChange={(e) => {
+                const raw = e.target.value.trim()
+                onMaxIter(raw === '' ? Number.NaN : Number(raw))
+              }}
+              className={[
+                'w-20 text-sm border rounded-sm px-3 py-1.5 bg-brand-white text-text-primary text-center font-mono focus:outline-none',
+                maxIterValid
+                  ? 'border-surface-border focus:border-forest-900/40'
+                  : 'border-red-400 focus:border-red-500',
+              ].join(' ')}
             />
           </div>
+          {!maxIterValid && (
+            <p className="text-xs text-red-700 mt-1.5">Max iterations must be an integer between 250 and 2000.</p>
+          )}
         </div>
 
         {/* Advanced: seed / metric / init — collapsed into a tidy row */}
@@ -807,13 +1052,22 @@ function ConfigPanel({
               Random Seed
             </label>
             <input
-              type="number" min={0}
-              value={randomState}
-              onChange={(e) => onRandomState(Math.max(0, parseInt(e.target.value) || 0))}
-              className="w-full text-sm border border-surface-border rounded-sm px-3 py-1.5
-                         bg-brand-white text-text-primary text-center font-mono
-                         focus:outline-none focus:border-forest-900/40"
+              type="number" min={0} step={1}
+              value={Number.isNaN(randomState) ? '' : randomState}
+              onChange={(e) => {
+                const raw = e.target.value.trim()
+                onRandomState(raw === '' ? Number.NaN : Number(raw))
+              }}
+              className={[
+                'w-full text-sm border rounded-sm px-3 py-1.5 bg-brand-white text-text-primary text-center font-mono focus:outline-none',
+                seedValid
+                  ? 'border-surface-border focus:border-forest-900/40'
+                  : 'border-red-400 focus:border-red-500',
+              ].join(' ')}
             />
+            {!seedValid && (
+              <p className="text-[11px] text-red-700 mt-1">Seed must be &ge; 0.</p>
+            )}
           </div>
           <div>
             <label className="text-xs font-medium text-text-muted uppercase tracking-[0.1em] block mb-1.5">
@@ -890,7 +1144,10 @@ function ConfigPanel({
               : <><SaveIcon className="w-4 h-4" />Run &amp; Save</>}
           </button>
           {selectedFeatures.length < 2 && (
-            <p className="text-xs text-amber-700">Select at least 2 features.</p>
+            <p className="text-xs text-red-700">Select at least 2 features.</p>
+          )}
+          {actualSampleCount !== null && actualSampleCount < 2 && (
+            <p className="text-xs text-red-700">At least 2 samples are required.</p>
           )}
         </div>
       </div>

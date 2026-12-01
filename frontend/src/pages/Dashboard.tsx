@@ -56,22 +56,22 @@ const MODULES: Module[] = [
   {
     id: '06', label: 'PCA vs t-SNE',
     desc:   'Side-by-side synchronized comparison of both projections.',
-    status: 'planned', path: '/dashboard/compare', group: 'analysis',
+    status: 'available', path: '/dashboard/compare', group: 'analysis',
   },
   {
     id: '07', label: 'Category Separation',
-    desc:   'Silhouette score, Davies-Bouldin index — label-assisted evaluation only.',
-    status: 'planned', path: '/dashboard/evaluation', group: 'evaluation',
+    desc:   'K-Means, Agglomerative & DBSCAN clustering, sensor-space validity metrics and post-hoc category agreement.',
+    status: 'available', path: '/dashboard/evaluation', group: 'evaluation',
   },
   {
     id: '08', label: 'Experiment History',
-    desc:   'Browse, re-run and compare all past analysis experiments.',
-    status: 'planned', path: '/dashboard/history', group: 'reporting',
+    desc:   'Search, filter, inspect, export and reopen saved PCA, t-SNE, Comparison and Evaluation experiments.',
+    status: 'available', path: '/dashboard/history', group: 'reporting',
   },
   {
     id: '09', label: 'Research Insights',
-    desc:   'Automated narrative summary of experiment findings.',
-    status: 'planned', path: '/dashboard/insights', group: 'reporting',
+    desc:   'Full-dataset sensor diagnostics, stored PCA/t-SNE/evaluation synthesis, compatible comparisons, and research exports.',
+    status: 'available', path: '/dashboard/insights', group: 'reporting',
   },
   {
     id: '10', label: 'Settings',
